@@ -5,69 +5,91 @@
    CONDITIONS OF ANY KIND, either express or implied.
 */
 
-#include <stdio.h>
+#include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <driver/gpio.h>
-#include "sdkconfig.h"
-#include <Arduino.h>
+#include <sdkconfig.h>
+#include <stdint.h>
+#include <tinyusb.h>
+#include <tusb_cdc_acm.h>
 
-/* Can run 'make menuconfig' to choose the GPIO to blink,
-   or you can edit the following line and set a number here.
-*/
-#define BLINK_GPIO (gpio_num_t)CONFIG_BLINK_GPIO
+#include "pinout.h"
 
-#ifndef LED_BUILTIN
-#define LED_BUILTIN 4
+// Blink task
+void blink_task(void *pvParameter) {
+  auto pin = (gpio_num_t)(uintptr_t)pvParameter;
+  gpio_reset_pin(pin);
+  gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+  unsigned state = 0;
+  while (1) {
+    gpio_set_level(pin, state);
+    state = !state;
+    vTaskDelay(pdMS_TO_TICKS(1000)); // 1 second delay
+  }
+}
+
+static const char *TAG = "example";
+static uint8_t buf[CONFIG_TINYUSB_CDC_RX_BUFSIZE + 1];
+
+void tinyusb_cdc_rx_callback(int itf, cdcacm_event_t *event) {
+  /* initialization */
+  size_t rx_size = 0;
+
+  /* read */
+  esp_err_t ret =
+      tinyusb_cdcacm_read(itf, buf, CONFIG_TINYUSB_CDC_RX_BUFSIZE, &rx_size);
+  if (ret == ESP_OK) {
+    ESP_LOGI(TAG, "Data from channel %d:", itf);
+    ESP_LOG_BUFFER_HEXDUMP(TAG, buf, rx_size, ESP_LOG_INFO);
+  } else {
+    ESP_LOGE(TAG, "Read error");
+  }
+
+  /* write back */
+  tinyusb_cdcacm_write_queue(itf, buf, rx_size);
+  tinyusb_cdcacm_write_flush(itf, 0);
+}
+
+void tinyusb_cdc_line_state_changed_callback(int itf, cdcacm_event_t *event) {
+  int dtr = event->line_state_changed_data.dtr;
+  int rts = event->line_state_changed_data.rts;
+}
+
+extern "C" void app_main(void) {
+  xTaskCreate(blink_task, "blink_task", configMINIMAL_STACK_SIZE * 2,
+              (void *)LED_BUILTIN, 5, NULL);
+  xTaskCreate(blink_task, "blink_task", configMINIMAL_STACK_SIZE * 2,
+              (void *)LED_GREEN, 5, NULL);
+  const tinyusb_config_t tusb_cfg = {
+      .device_descriptor = NULL,
+      .string_descriptor = NULL,
+      .external_phy = false,
+      .configuration_descriptor = NULL,
+  };
+
+  ESP_ERROR_CHECK(tinyusb_driver_install(&tusb_cfg));
+
+  tinyusb_config_cdcacm_t acm_cfg = {
+      .usb_dev = TINYUSB_USBDEV_0,
+      .cdc_port = TINYUSB_CDC_ACM_0,
+      .rx_unread_buf_sz = 64,
+      .callback_rx =
+          &tinyusb_cdc_rx_callback, // the first way to register a callback
+      .callback_rx_wanted_char = NULL,
+      .callback_line_state_changed = NULL,
+      .callback_line_coding_changed = NULL};
+
+  ESP_ERROR_CHECK(tusb_cdc_acm_init(&acm_cfg));
+  /* the second way to register a callback */
+  ESP_ERROR_CHECK(tinyusb_cdcacm_register_callback(
+      TINYUSB_CDC_ACM_0, CDC_EVENT_LINE_STATE_CHANGED,
+      &tinyusb_cdc_line_state_changed_callback));
+
+#if (CONFIG_TINYUSB_CDC_COUNT > 1)
+  acm_cfg.cdc_port = TINYUSB_CDC_ACM_1;
+  ESP_ERROR_CHECK(tusb_cdc_acm_init(&acm_cfg));
+  ESP_ERROR_CHECK(tinyusb_cdcacm_register_callback(
+      TINYUSB_CDC_ACM_1, CDC_EVENT_LINE_STATE_CHANGED,
+      &tinyusb_cdc_line_state_changed_callback));
 #endif
-
-void blink_task(void *pvParameter)
-{
-    /* Configure the IOMUX register for pad BLINK_GPIO (some pads are
-       muxed to GPIO on reset already, but some default to other
-       functions and need to be switched to GPIO. Consult the
-       Technical Reference for a list of pads and their default
-       functions.)
-    */
-    gpio_pad_select_gpio(BLINK_GPIO);
-    /* Set the GPIO as a push/pull output */
-    gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT);
-    while(1) {
-        /* Blink off (output low) */
-        gpio_set_level(BLINK_GPIO, 0);
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-        /* Blink on (output high) */
-        gpio_set_level(BLINK_GPIO, 1);
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
-    }
 }
-
-#if !CONFIG_AUTOSTART_ARDUINO
-void arduinoTask(void *pvParameter) {
-    pinMode(LED_BUILTIN, OUTPUT);
-    while(1) {
-        digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
-        delay(1000);
-    }
-}
-
-extern "C" void app_main()
-{
-    // initialize arduino library before we start the tasks
-    initArduino();
-
-    xTaskCreate(&blink_task, "blink_task", configMINIMAL_STACK_SIZE, NULL, 5, NULL);
-    xTaskCreate(&arduinoTask, "arduino_task", configMINIMAL_STACK_SIZE, NULL, 5, NULL);
-}
-#else
-void setup() {
-    Serial.begin(115200);
-    xTaskCreate(&blink_task, "blink_task", configMINIMAL_STACK_SIZE, NULL, 5, NULL);
-    pinMode(LED_BUILTIN, OUTPUT);
-}
-void loop() {
-    digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
-    Serial.println("Hello!");
-    delay(1000);
-}
-#endif
